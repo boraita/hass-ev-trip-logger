@@ -175,6 +175,16 @@ CONF_MIN_TRIP_DISTANCE: Final = "min_trip_distance_km"
 CONF_IDLE_TIMEOUT: Final = "idle_timeout_minutes"
 CONF_ENERGY_PRICE: Final = "energy_price_kwh"
 CONF_ENERGY_PRICE_ENTITY: Final = "energy_price_entity"
+# Optional pair of cumulative energy counters exposed by a solar-aware
+# wallbox: energy delivered to the car from the grid and from the
+# photovoltaic system. When both are set, a home charge is priced on its
+# grid share only (see energy_origin.py).
+CONF_GRID_ENERGY_SENSOR: Final = "evse_grid_energy_sensor"
+CONF_SOLAR_ENERGY_SENSOR: Final = "evse_solar_energy_sensor"
+# Price given to the solar share, per kWh. 0 = self-produced energy is
+# free; set the feed-in tariff to count the export revenue given up.
+CONF_SOLAR_ENERGY_PRICE: Final = "solar_energy_price_kwh"
+DEFAULT_SOLAR_ENERGY_PRICE: Final = 0.0
 CONF_CURRENCY: Final = "currency"
 CONF_HOME_ZONE: Final = "home_zone"
 # v0.8.10 — secondary "home" locations (second house, holiday home, …):
@@ -225,6 +235,9 @@ SERVICE_RECOVER_MISSING_TRIPS: Final = "recover_missing_trips"
 # power sensor's recorder history within [started_at, ended_at],
 # optionally masked by the charge_sensor=on windows.
 SERVICE_BACKFILL_CHARGE_EVSE: Final = "backfill_charge_evse"
+# Split a charge between grid and solar energy from two cumulative
+# wallbox counters read over the charge window, and re-price it.
+SERVICE_SPLIT_CHARGE_ORIGIN: Final = "split_charge_origin"
 SERVICE_FIX_SPEED_STATS: Final = "fix_speed_stats"
 SERVICE_HEAL_HISTORY: Final = "heal_history"
 

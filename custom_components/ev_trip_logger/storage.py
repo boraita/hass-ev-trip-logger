@@ -525,6 +525,11 @@ CREATE TABLE IF NOT EXISTS charges (
     -- rows carried an `evse_energy_kwh`, and four of the five samples
     -- in that "metered" pool rested on invoice figures.
     evse_source TEXT,
+    -- Wallbox-side energy of the charge by origin, from the two optional
+    -- cumulative counters (grid / solar). NULL when the split was never
+    -- computed, so "no split" stays distinguishable from "0 kWh solar".
+    grid_energy_kwh REAL,
+    solar_energy_kwh REAL,
     -- v0.8.34: where the car was when the session ended, from the
     -- device_tracker. Charges carry no coordinates of their own, and
     -- `location` is 'not_home' for every public charger, so this is the
@@ -769,6 +774,9 @@ class ChargeRecord:
     # to be able to tell a wallbox reading from a typed-in receipt, and
     # until this existed it could not.
     evse_source: str | None = None
+    # Wallbox-side kWh by origin; None when the split was never computed.
+    grid_energy_kwh: float | None = None
+    solar_energy_kwh: float | None = None
     # v0.6.0: peak instantaneous charging power observed during the
     # session (max |power_kw| sample). Drives the DCFC-stress
     # accumulator in the SoH model; sessions ≥ 100 kW are flagged as
@@ -818,6 +826,8 @@ class ChargeRecord:
             "location": self.location,
             "notes": self.notes,
             "is_dcfc": self.is_dcfc,
+            "grid_energy_kwh": self.grid_energy_kwh,
+            "solar_energy_kwh": self.solar_energy_kwh,
         }
 
 
@@ -1087,6 +1097,11 @@ class TripStorage:
         # guessed at.
         if "evse_source" not in charge_cols:
             conn.execute("ALTER TABLE charges ADD COLUMN evse_source TEXT")
+        # Energy by origin (grid / solar). Existing rows stay NULL: the
+        # split is only ever written from the two wallbox counters.
+        for col in ("grid_energy_kwh", "solar_energy_kwh"):
+            if col not in charge_cols:
+                conn.execute(f"ALTER TABLE charges ADD COLUMN {col} REAL")
         # v0.8.40: clear efficiencies that were never physically possible.
         # Until this release the plausibility band was only a read filter,
         # so rows were stored with whatever the division produced — the
@@ -2585,6 +2600,62 @@ class TripStorage:
                 ),
             )
             return int(cur.lastrowid or 0)
+
+    async def async_set_charge_energy_origin(
+        self,
+        charge_id: int,
+        grid_kwh: float,
+        solar_kwh: float,
+        total_cost: float | None,
+    ) -> ChargeRecord | None:
+        """Store a charge's grid / solar split and, optionally, its cost.
+
+        `grid_kwh` and `solar_kwh` are wallbox-side energies. `total_cost`
+        is the money paid for the session once the split is priced; pass
+        None to record the split without touching the cost (a row whose
+        price the user locked). `price_per_kwh` is re-derived from the
+        total so the two columns never disagree. Returns the updated
+        record, or None when the row does not exist.
+        """
+        return await self._hass.async_add_executor_job(
+            self._set_charge_energy_origin,
+            charge_id, grid_kwh, solar_kwh, total_cost,
+        )
+
+    def _set_charge_energy_origin(
+        self,
+        charge_id: int,
+        grid_kwh: float,
+        solar_kwh: float,
+        total_cost: float | None,
+    ) -> ChargeRecord | None:
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            cur = conn.execute(
+                "UPDATE charges SET grid_energy_kwh = ?, solar_energy_kwh = ? "
+                "WHERE id = ?",
+                (round(grid_kwh, 3), round(solar_kwh, 3), charge_id),
+            )
+            if not cur.rowcount:
+                return None
+            if total_cost is not None:
+                row = conn.execute(
+                    "SELECT kwh FROM charges WHERE id = ?", (charge_id,),
+                ).fetchone()
+                kwh = float(row["kwh"] or 0.0) if row else 0.0
+                conn.execute(
+                    "UPDATE charges SET total_cost = ?, price_per_kwh = ? "
+                    "WHERE id = ?",
+                    (
+                        float(total_cost),
+                        float(total_cost) / kwh if kwh > 0 else 0.0,
+                        charge_id,
+                    ),
+                )
+            row = conn.execute(
+                "SELECT * FROM charges WHERE id = ?", (charge_id,),
+            ).fetchone()
+            return _row_to_charge(row) if row else None
 
     async def async_get_last_charge(self) -> ChargeRecord | None:
         return await self._hass.async_add_executor_job(self._get_last_charge)
@@ -5144,6 +5215,14 @@ def _row_to_charge(row: sqlite3.Row) -> ChargeRecord:
         # tests VALUES. See the SIM118 note in pyproject.toml.
         evse_source=(
             row["evse_source"] if "evse_source" in row.keys() else None
+        ),
+        grid_energy_kwh=(
+            row["grid_energy_kwh"]
+            if "grid_energy_kwh" in row.keys() else None
+        ),
+        solar_energy_kwh=(
+            row["solar_energy_kwh"]
+            if "solar_energy_kwh" in row.keys() else None
         ),
         charge_lat=row["charge_lat"] if "charge_lat" in row.keys() else None,
         charge_lon=row["charge_lon"] if "charge_lon" in row.keys() else None,

@@ -35,6 +35,10 @@ from .const import (
     CONF_DRIVER_SENSOR,
     CONF_ENERGY_PRICE,
     CONF_ENERGY_PRICE_ENTITY,
+    CONF_GRID_ENERGY_SENSOR,
+    CONF_SOLAR_ENERGY_PRICE,
+    CONF_SOLAR_ENERGY_SENSOR,
+    DEFAULT_SOLAR_ENERGY_PRICE,
     CONF_HOME_ZONE,
     CONF_SECONDARY_HOME_ZONES,
     CONF_SECONDARY_HOME_COORDS,
@@ -490,6 +494,36 @@ def _optional_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
                 CONF_ENERGY_PRICE_ENTITY,
                 description={"suggested_value": defaults.get(CONF_ENERGY_PRICE_ENTITY)},
             ): EntitySelector(EntitySelectorConfig(domain="sensor")),
+            # Optional grid / solar energy counters of a solar-aware
+            # wallbox. With both set, a home charge is priced on its
+            # grid share; the solar share is priced at the value below.
+            _optional(
+                CONF_GRID_ENERGY_SENSOR,
+                EntitySelector(
+                    EntitySelectorConfig(domain="sensor", device_class="energy")
+                ),
+            ): EntitySelector(
+                EntitySelectorConfig(domain="sensor", device_class="energy")
+            ),
+            _optional(
+                CONF_SOLAR_ENERGY_SENSOR,
+                EntitySelector(
+                    EntitySelectorConfig(domain="sensor", device_class="energy")
+                ),
+            ): EntitySelector(
+                EntitySelectorConfig(domain="sensor", device_class="energy")
+            ),
+            vol.Optional(
+                CONF_SOLAR_ENERGY_PRICE,
+                default=defaults.get(
+                    CONF_SOLAR_ENERGY_PRICE, DEFAULT_SOLAR_ENERGY_PRICE
+                ),
+            ): NumberSelector(
+                NumberSelectorConfig(
+                    min=0, max=5, step=0.001, mode=NumberSelectorMode.BOX,
+                    unit_of_measurement="/kWh",
+                )
+            ),
             # ISO-4217 code — dropdown of common currencies, custom entry
             # allowed for anything not listed (keeps it free-form but guides
             # away from typos like "EURO").

@@ -562,3 +562,37 @@ heal_history:
       description: Restrict the action to a specific config entry.
       selector:
         text:
+
+split_charge_origin:
+  name: Split a charge between grid and solar energy
+  description: >-
+    Read the two configured cumulative wallbox counters (grid energy and
+    solar energy) from the recorder over the charge window, store the
+    energy by origin on the row and re-price the charge: the grid share
+    at the grid price, the solar share at the configured solar price.
+    Runs automatically after every home charge when both counters are
+    configured; call it by hand for a charge that closed before they
+    were. Recorder retention applies. A charge whose price was set by
+    hand keeps its cost and only gets the split.
+  fields:
+    charge_id:
+      name: Charge ID
+      description: Existing charge row to split. Find it in the recent_charges attribute.
+      required: true
+      selector:
+        number:
+          min: 1
+          mode: box
+    grid_price_per_kwh:
+      name: Grid price per kWh (optional)
+      description: Price of the grid share. Defaults to the price already on the charge, or to the current home tariff when the charge was split before.
+      selector:
+        number:
+          min: 0
+          max: 5
+          step: 0.001
+          mode: box
+    entry_id:
+      name: Entry ID
+      selector:
+        text:
