@@ -1180,6 +1180,9 @@ def _charge_to_attr(charge: Any) -> dict[str, Any]:
         "notes": charge.notes,
         "is_dcfc": charge.is_dcfc,
         "price_locked": getattr(charge, "price_locked", False),
+        # Wallbox-side energy by origin; None when never split.
+        "grid_energy_kwh": _r(getattr(charge, "grid_energy_kwh", None), 2),
+        "solar_energy_kwh": _r(getattr(charge, "solar_energy_kwh", None), 2),
         # v0.5.90 — AC-side metered energy + AC→DC efficiency.
         "evse_energy_kwh": _r(
             getattr(charge, "evse_energy_kwh", None), 2

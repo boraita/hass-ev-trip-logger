@@ -57,6 +57,10 @@ from .const import (
     CONF_CURRENCY,
     CONF_ENERGY_PRICE,
     CONF_ENERGY_PRICE_ENTITY,
+    CONF_GRID_ENERGY_SENSOR,
+    CONF_SOLAR_ENERGY_PRICE,
+    CONF_SOLAR_ENERGY_SENSOR,
+    DEFAULT_SOLAR_ENERGY_PRICE,
     CONF_HOME_ZONE,
     CONF_SECONDARY_HOME_ZONES,
     CONF_SECONDARY_HOME_COORDS,
@@ -108,6 +112,7 @@ from .const import (
     EVENT_TRIP_ENDED,
     EVENT_TRIP_STARTED,
 )
+from .energy_origin import counter_delta_kwh, split_cost, state_kwh
 from .storage import (
     ChargeRecord,
     TripRecord,
@@ -640,6 +645,19 @@ _CHARGE_GUARD_VETO_KW = 1.0
 # comfortable margin rather than racing it.
 _EVSE_BACKFILL_DELAY_S = 30.0
 
+# Delay before splitting a just-closed charge between grid and solar. Runs
+# after the EVSE replay above so both writers never touch the row at once,
+# and late enough for the wallbox to have published its final counters.
+_ORIGIN_SPLIT_DELAY_S = 90.0
+# The car's charging flag is often cloud-polled and lags the wallbox by
+# minutes, so the counters are read slightly before the recorded start
+# and slightly after the recorded end of the session.
+_ORIGIN_WINDOW_LEAD = timedelta(minutes=5)
+_ORIGIN_WINDOW_TAIL = timedelta(minutes=5)
+# Below this wallbox-side energy the counters did not move for this
+# session (charge away from home, or counters not updating): no split.
+_ORIGIN_MIN_KWH = 0.05
+
 # v0.5.97 — driver-sensor pre/post window used by `_async_driver_during`
 # and the live-close fallback. Wide enough to catch BT/AA flickers that
 # pair briefly *before* ignition (the trip-191 case: AA went on at
@@ -1079,6 +1097,14 @@ class EvTripLoggerCoordinator:
         self._recent_limit = max(1, int(merged.get(CONF_RECENT_LIMIT, DEFAULT_RECENT_LIMIT)))
         self._energy_price = float(merged.get(CONF_ENERGY_PRICE, DEFAULT_ENERGY_PRICE))
         self._energy_price_entity = merged.get(CONF_ENERGY_PRICE_ENTITY) or None
+        # Optional grid / solar energy counters of the wallbox; the split
+        # is only computed when both are configured.
+        self._grid_energy_sensor = merged.get(CONF_GRID_ENERGY_SENSOR) or None
+        self._solar_energy_sensor = merged.get(CONF_SOLAR_ENERGY_SENSOR) or None
+        self._solar_energy_price = float(
+            merged.get(CONF_SOLAR_ENERGY_PRICE, DEFAULT_SOLAR_ENERGY_PRICE)
+            or 0.0
+        )
         self._currency = merged.get(CONF_CURRENCY, DEFAULT_CURRENCY)
         self._home_zone = merged.get(CONF_HOME_ZONE, DEFAULT_HOME_ZONE)
         # v0.8.10 — secondary "home" locations (second house, holiday
@@ -1117,6 +1143,8 @@ class EvTripLoggerCoordinator:
         self._unsub_stuck_watchdog: CALLBACK_TYPE | None = None
         # v0.8.19 — charge_id → cancel handle for a deferred EVSE replay.
         self._pending_evse_backfills: dict[int, CALLBACK_TYPE] = {}
+        # charge_id → cancel handle for a deferred grid/solar split.
+        self._pending_origin_splits: dict[int, CALLBACK_TYPE] = {}
         # v0.8.27 — trip_id → cancel handle for a deferred vehicle-native
         # energy heal. Kept so `async_stop` can drop a heal that would
         # otherwise fire through a stopped coordinator's storage.
@@ -1428,7 +1456,7 @@ class EvTripLoggerCoordinator:
             from homeassistant.components.recorder.history import (  # noqa: PLC0415
                 state_changes_during_period,
             )
-        except Exception:  # pragma: no cover — recorder always present
+        except Exception:  # pragma: no cover: recorder always present
             return None
         start = when - timedelta(minutes=30)
         end = when + timedelta(minutes=5)
@@ -1438,7 +1466,7 @@ class EvTripLoggerCoordinator:
                 state_changes_during_period,
                 self.hass, start, end, entity_id,
             )
-        except Exception as exc:  # pragma: no cover — defensive
+        except Exception as exc:  # pragma: no cover: defensive
             _LOGGER.debug(
                 "Recorder GPS lookup failed for %s @ %s: %s",
                 entity_id, when, exc,
@@ -1509,7 +1537,7 @@ class EvTripLoggerCoordinator:
                     "elevation_variance_m2": variance,
                 },
             )
-        except Exception as exc:  # pragma: no cover — defensive
+        except Exception as exc:  # pragma: no cover: defensive
             _LOGGER.debug(
                 "elevation patch on trip %s failed: %s", trip_id, exc,
             )
@@ -1641,7 +1669,7 @@ class EvTripLoggerCoordinator:
             from homeassistant.components.recorder.history import (  # noqa: PLC0415
                 state_changes_during_period,
             )
-        except Exception:  # pragma: no cover — recorder always present
+        except Exception:  # pragma: no cover: recorder always present
             return
         recorder = get_instance(self.hass)
         labelled = {"meter": 0, "invoice": 0}
@@ -2150,7 +2178,7 @@ class EvTripLoggerCoordinator:
                     window=_CAPACITY_CHARGE_WINDOW,
                 )
             )
-        except Exception as exc:  # pragma: no cover — defensive
+        except Exception as exc:  # pragma: no cover: defensive
             _LOGGER.debug("effective capacity query failed: %s", exc)
             return
         self._battery_capacity_calibration_n = n
@@ -2260,7 +2288,7 @@ class EvTripLoggerCoordinator:
                 logger_km,
                 f"{odo:.0f} km" if odo is not None else "?",
             )
-        except Exception as exc:  # pragma: no cover — defensive
+        except Exception as exc:  # pragma: no cover: defensive
             _LOGGER.debug("capacity_history snapshot failed: %s", exc)
 
     async def _async_heal_energy_after_calibration(self) -> None:
@@ -2273,7 +2301,7 @@ class EvTripLoggerCoordinator:
         new_capacity = self.battery_capacity
         try:
             n = await self.storage.async_recompute_energy_from_capacity(new_capacity)
-        except Exception as exc:  # pragma: no cover — defensive
+        except Exception as exc:  # pragma: no cover: defensive
             _LOGGER.warning("Energy heal failed: %s", exc)
             return
         if n == 0:
@@ -2286,7 +2314,7 @@ class EvTripLoggerCoordinator:
             await self.storage.async_recompute_trip_costs_from_charges(
                 default_price=self._current_energy_price()
             )
-        except Exception as exc:  # pragma: no cover — defensive
+        except Exception as exc:  # pragma: no cover: defensive
             _LOGGER.debug("Cost re-heal post-energy-heal failed: %s", exc)
         # Refresh in-memory last_trip + listeners so the dashboard
         # picks the rewritten values up immediately.
@@ -2308,7 +2336,7 @@ class EvTripLoggerCoordinator:
                 min_distance_km=_SCORE_BASELINE_MIN_DISTANCE_KM,
                 min_trips=_SCORE_BASELINE_MIN_TRIPS,
             )
-        except Exception as exc:  # pragma: no cover — defensive
+        except Exception as exc:  # pragma: no cover: defensive
             _LOGGER.debug("score baseline query failed: %s", exc)
             return
         self.score_baseline_trip_count = n
@@ -2602,6 +2630,7 @@ class EvTripLoggerCoordinator:
         self._cancel_pending_open()
         # v0.8.19 — same reasoning for a deferred EVSE replay.
         self._cancel_pending_evse_backfills()
+        self._cancel_pending_origin_splits()
         # v0.8.27 — and for the late-zone-arrival dwell check and the
         # vehicle-native energy heal, the last two deferred writers that
         # could still fire after the coordinator stopped.
@@ -2839,7 +2868,7 @@ class EvTripLoggerCoordinator:
                 {"entity_id": targets},
                 blocking=False,
             )
-        except Exception as exc:  # pragma: no cover — defensive
+        except Exception as exc:  # pragma: no cover: defensive
             _LOGGER.debug("update_entity refresh (metrics) failed: %s", exc)
 
     @callback
@@ -3234,7 +3263,7 @@ class EvTripLoggerCoordinator:
         if energy is None and distance > 0:
             try:
                 avg_per_100 = await self.storage.async_avg_consumption_kwh_per_100km()
-            except Exception:  # pragma: no cover — defensive
+            except Exception:  # pragma: no cover: defensive
                 avg_per_100 = None
             if avg_per_100 and avg_per_100 > 0:
                 energy = distance * avg_per_100 / 100.0
@@ -4013,7 +4042,7 @@ class EvTripLoggerCoordinator:
             return
         try:
             ok = await self._abrp.send(tlm)
-        except Exception as exc:  # pragma: no cover — defensive
+        except Exception as exc:  # pragma: no cover: defensive
             _LOGGER.debug("ABRP push raised: %s", exc)
             return
         if ok:
@@ -4399,7 +4428,7 @@ class EvTripLoggerCoordinator:
                     await self.storage.async_recompute_trip_costs_from_charges(
                         default_price=self._current_energy_price(),
                     )
-                except Exception:  # pragma: no cover — defensive
+                except Exception:  # pragma: no cover: defensive
                     _LOGGER.exception("Cost replay after charge merge failed")
                 _LOGGER.info(
                     "Merged %.2f kWh into charge #%s (%s)",
@@ -4416,6 +4445,9 @@ class EvTripLoggerCoordinator:
                     and merged.charge_id is not None
                 ):
                     self._schedule_evse_backfill(merged.charge_id)
+                self._maybe_schedule_origin_split(
+                    merged.charge_id, merged.location,
+                )
                 self.hass.bus.async_fire(
                     EVENT_CHARGE_LOGGED,
                     {"entry_id": self.entry_id, **merged.to_dict()},
@@ -4469,6 +4501,191 @@ class EvTripLoggerCoordinator:
             and (location is None or self._is_at_any_home(location))
         ):
             self._schedule_evse_backfill(record.charge_id)
+        self._maybe_schedule_origin_split(record.charge_id, location)
+
+    def _maybe_schedule_origin_split(
+        self, charge_id: int | None, location: str | None,
+    ) -> None:
+        """Queue the grid/solar split of a just-closed home charge.
+
+        Nothing happens unless both origin counters are configured. A
+        charge away from home never moved the wallbox counters, so it is
+        skipped when the location says so; with no location at all the
+        split runs and the counters themselves decide (no growth, no
+        split).
+        """
+        if (
+            charge_id is None
+            or not self._grid_energy_sensor
+            or not self._solar_energy_sensor
+        ):
+            return
+        if location not in (None, "auto") and not self._is_at_any_home(location):
+            return
+
+        async def _run(_now: datetime | None = None) -> None:
+            self._pending_origin_splits.pop(charge_id, None)
+            try:
+                await self.async_split_charge_origin_service(charge_id=charge_id)
+            except Exception:  # pragma: no cover: defensive
+                _LOGGER.exception(
+                    "Grid/solar split failed for charge %s", charge_id,
+                )
+
+        # A merge re-closes the same row: replace the pending split so the
+        # counters are read once, over the whole extended session.
+        existing = self._pending_origin_splits.pop(charge_id, None)
+        if existing:
+            existing()
+        self._pending_origin_splits[charge_id] = async_call_later(
+            self.hass, _ORIGIN_SPLIT_DELAY_S, _run
+        )
+
+    def _cancel_pending_origin_splits(self) -> None:
+        """Drop every deferred grid/solar split (entry unload / reload)."""
+        for unsub in list(self._pending_origin_splits.values()):
+            if unsub:
+                unsub()
+        self._pending_origin_splits.clear()
+
+    async def _async_counter_growth_kwh(
+        self, entity_id: str, window_start: datetime, window_end: datetime,
+    ) -> float | None:
+        """Growth of a cumulative energy counter over a window, in kWh.
+
+        Reads the recorder, including the state in effect at
+        `window_start`, so a counter that only changes while charging
+        still yields its pre-session value. Returns None when the
+        recorder has no usable sample (retention purged them, or the
+        entity never reported a number).
+        """
+        try:
+            from homeassistant.components.recorder import get_instance  # noqa: PLC0415
+            from homeassistant.components.recorder.history import (  # noqa: PLC0415
+                state_changes_during_period,
+            )
+        except Exception:  # pragma: no cover: recorder always present
+            return None
+        try:
+            result = await get_instance(self.hass).async_add_executor_job(
+                state_changes_during_period,
+                self.hass, window_start, window_end, entity_id,
+            )
+        except Exception as exc:  # pragma: no cover: defensive
+            _LOGGER.warning(
+                "split_charge_origin: recorder query failed for %s: %s",
+                entity_id, exc,
+            )
+            return None
+        states = result.get(entity_id, []) if isinstance(result, dict) else []
+        return counter_delta_kwh(state_kwh(state) for state in states)
+
+    async def async_split_charge_origin_service(
+        self,
+        *,
+        charge_id: int,
+        grid_price_per_kwh: float | None = None,
+    ) -> ChargeRecord | None:
+        """Split a charge between grid and solar energy and re-price it.
+
+        The two configured cumulative counters are read from the recorder
+        over the charge window (slightly widened, see
+        `_ORIGIN_WINDOW_LEAD`); their growth is the wallbox-side energy
+        by origin. The grid share is priced at `grid_price_per_kwh`, the
+        solar share at the configured solar price, and the total replaces
+        the charge cost, unless the user locked the price, in which case
+        only the split is recorded.
+
+        `grid_price_per_kwh` defaults to the price already on a row that
+        was never split (the tariff captured when the charge closed) and
+        to the live home tariff otherwise. Reading the whole window again
+        makes the call idempotent: a session extended by a merged pulse
+        is simply split afresh.
+
+        Returns the updated record, or None when the split could not be
+        computed (counters not configured, no recorder samples, or no
+        energy delivered through the wallbox).
+        """
+        if not self._grid_energy_sensor or not self._solar_energy_sensor:
+            _LOGGER.warning(
+                "split_charge_origin: grid and solar energy sensors are "
+                "not both configured for entry %s", self.entry_id,
+            )
+            return None
+        existing = await self.storage.async_get_charge_by_id(charge_id)
+        if existing is None:
+            _LOGGER.warning("split_charge_origin: charge_id=%s not found", charge_id)
+            return None
+        if existing.started_at is None or existing.ended_at is None:
+            _LOGGER.warning(
+                "split_charge_origin: charge %s missing started_at/ended_at",
+                charge_id,
+            )
+            return None
+        window_start = existing.started_at - _ORIGIN_WINDOW_LEAD
+        window_end = min(existing.ended_at + _ORIGIN_WINDOW_TAIL, dt_util.now())
+        grid_kwh = await self._async_counter_growth_kwh(
+            self._grid_energy_sensor, window_start, window_end,
+        )
+        solar_kwh = await self._async_counter_growth_kwh(
+            self._solar_energy_sensor, window_start, window_end,
+        )
+        if grid_kwh is None or solar_kwh is None:
+            _LOGGER.warning(
+                "split_charge_origin: no recorder samples for the origin "
+                "counters in [%s, %s] (charge %s)",
+                window_start.isoformat(), window_end.isoformat(), charge_id,
+            )
+            return None
+        if grid_kwh + solar_kwh < _ORIGIN_MIN_KWH:
+            _LOGGER.info(
+                "split_charge_origin: the origin counters did not move "
+                "during charge %s, nothing to split", charge_id,
+            )
+            return None
+        total_cost: float | None = None
+        if not existing.price_locked:
+            if grid_price_per_kwh is None:
+                grid_price_per_kwh = (
+                    float(existing.price_per_kwh)
+                    if existing.grid_energy_kwh is None
+                    and existing.price_per_kwh is not None
+                    else self._current_energy_price()
+                )
+            total_cost = split_cost(
+                grid_kwh, solar_kwh,
+                float(grid_price_per_kwh), self._solar_energy_price,
+            )
+        updated = await self.storage.async_set_charge_energy_origin(
+            charge_id, grid_kwh, solar_kwh, total_cost,
+        )
+        if updated is None:
+            return None
+        if self.last_charge is not None and self.last_charge.charge_id == charge_id:
+            self.last_charge = updated
+        if total_cost is not None:
+            # The cost is an input of the battery pool: replay it so the
+            # trips driven on this energy are re-priced too.
+            try:
+                await self.storage.async_recompute_trip_costs_from_charges(
+                    default_price=self._current_energy_price(),
+                )
+            except Exception:  # pragma: no cover: defensive
+                _LOGGER.exception("Cost replay after %s failed", "origin split")
+        self.hass.bus.async_fire(
+            EVENT_CHARGE_LOGGED,
+            {"entry_id": self.entry_id, **updated.to_dict()},
+        )
+        self._notify_listeners()
+        self._notify_trip_log_listeners()
+        _LOGGER.info(
+            "split_charge_origin: charge %s → grid %.2f kWh, solar %.2f kWh, "
+            "cost %s",
+            charge_id, grid_kwh, solar_kwh,
+            "unchanged (price locked)" if total_cost is None
+            else f"{total_cost:.2f}",
+        )
+        return updated
 
     def _schedule_evse_backfill(self, charge_id: int) -> None:
         """Integrate a just-closed charge's EVSE window from the recorder.
@@ -4490,7 +4707,7 @@ class EvTripLoggerCoordinator:
                 patched = await self.async_backfill_charge_evse_service(
                     charge_id=charge_id,
                 )
-            except Exception:  # pragma: no cover — defensive
+            except Exception:  # pragma: no cover: defensive
                 _LOGGER.exception(
                     "Auto EVSE backfill failed for charge %s", charge_id,
                 )
@@ -4750,7 +4967,7 @@ class EvTripLoggerCoordinator:
             recovered = await self.async_recover_missing_trips_service(
                 since=last_trip.ended_at, until=now,
             )
-        except Exception as exc:  # pragma: no cover — defensive
+        except Exception as exc:  # pragma: no cover: defensive
             _LOGGER.debug(
                 "Orphan recovery attempt raised: %s — falling back "
                 "to orphan_odo_only insert", exc,
@@ -4961,7 +5178,7 @@ class EvTripLoggerCoordinator:
         )
         try:
             trip_id = await self.storage.async_insert(record)
-        except Exception as exc:  # pragma: no cover — defensive
+        except Exception as exc:  # pragma: no cover: defensive
             _LOGGER.warning("Orphan trip insert failed: %s", exc)
             return
         record.trip_id = trip_id
@@ -5090,7 +5307,7 @@ class EvTripLoggerCoordinator:
         )
         try:
             trip_id = await self.storage.async_insert(record)
-        except Exception as exc:  # pragma: no cover — defensive
+        except Exception as exc:  # pragma: no cover: defensive
             _LOGGER.warning("Disconnect orphan insert failed: %s", exc)
             return
         record.trip_id = trip_id
@@ -5400,7 +5617,7 @@ class EvTripLoggerCoordinator:
                 {"entity_id": targets},
                 blocking=False,
             )
-        except Exception as exc:  # pragma: no cover — defensive
+        except Exception as exc:  # pragma: no cover: defensive
             _LOGGER.debug("update_entity refresh failed: %s", exc)
 
     def _cancel_live_tick(self) -> None:
@@ -5707,7 +5924,7 @@ class EvTripLoggerCoordinator:
         if energy is None and distance > 0:
             try:
                 avg_per_100 = await self.storage.async_avg_consumption_kwh_per_100km()
-            except Exception:  # pragma: no cover — defensive
+            except Exception:  # pragma: no cover: defensive
                 avg_per_100 = None
             if avg_per_100 and avg_per_100 > 0:
                 energy = distance * avg_per_100 / 100.0
@@ -6404,7 +6621,7 @@ class EvTripLoggerCoordinator:
                 await self.storage.async_recompute_trip_costs_from_charges(
                     default_price=self._current_energy_price(),
                 )
-            except Exception:  # pragma: no cover — defensive
+            except Exception:  # pragma: no cover: defensive
                 _LOGGER.exception("Cost replay after delete_last_charge failed")
             self._notify_listeners()
             self._notify_trip_log_listeners()
@@ -6590,7 +6807,7 @@ class EvTripLoggerCoordinator:
             from homeassistant.components.recorder.history import (  # noqa: PLC0415
                 state_changes_during_period,
             )
-        except Exception:  # pragma: no cover — recorder always present
+        except Exception:  # pragma: no cover: recorder always present
             _LOGGER.warning(
                 "backfill_charge_evse: recorder integration unavailable",
             )
@@ -6613,7 +6830,7 @@ class EvTripLoggerCoordinator:
                 )
                 if isinstance(sub, dict):
                     result.update(sub)
-        except Exception as exc:  # pragma: no cover — defensive
+        except Exception as exc:  # pragma: no cover: defensive
             _LOGGER.warning(
                 "backfill_charge_evse: recorder query failed for "
                 "charge %s: %s", charge_id, exc,
@@ -7070,7 +7287,7 @@ class EvTripLoggerCoordinator:
                 state_changes_during_period,
                 self.hass, since, until, self._vehicle_on,
             )
-        except Exception as exc:  # pragma: no cover — defensive
+        except Exception as exc:  # pragma: no cover: defensive
             _LOGGER.debug(
                 "recover_missing_trips: vehicle_on query failed: %s", exc,
             )

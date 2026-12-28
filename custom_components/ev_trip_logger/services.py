@@ -11,6 +11,7 @@ from homeassistant.helpers import config_validation as cv
 from .const import (
     DOMAIN,
     SERVICE_BACKFILL_CHARGE_EVSE,
+    SERVICE_SPLIT_CHARGE_ORIGIN,
     SERVICE_DELETE_LAST_CHARGE,
     SERVICE_DELETE_LAST_TRIP,
     SERVICE_END_TRIP,
@@ -407,6 +408,28 @@ def async_register_services(hass: HomeAssistant) -> None:
         ),
     )
 
+    async def _split_charge_origin(call: ServiceCall) -> None:
+        charge_id = int(call.data["charge_id"])
+        for c in _resolve_coordinators(hass, call):
+            await c.async_split_charge_origin_service(
+                charge_id=charge_id,
+                grid_price_per_kwh=call.data.get("grid_price_per_kwh"),
+            )
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_SPLIT_CHARGE_ORIGIN, _split_charge_origin,
+        schema=_SCHEMA_ENTRY.extend(
+            {
+                vol.Required("charge_id"): vol.All(
+                    vol.Coerce(int), vol.Range(min=1),
+                ),
+                vol.Optional("grid_price_per_kwh"): vol.All(
+                    vol.Coerce(float), vol.Range(min=0),
+                ),
+            }
+        ),
+    )
+
 
 @callback
 def async_unregister_services(hass: HomeAssistant) -> None:
@@ -425,6 +448,7 @@ def async_unregister_services(hass: HomeAssistant) -> None:
         SERVICE_SET_CHARGE,
         SERVICE_RECOVER_MISSING_TRIPS,
         SERVICE_BACKFILL_CHARGE_EVSE,
+    SERVICE_SPLIT_CHARGE_ORIGIN,
         SERVICE_FIX_SPEED_STATS,
         SERVICE_HEAL_HISTORY,
     ):
